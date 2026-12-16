@@ -1,78 +1,75 @@
+import { retiredProviderFieldsResponse } from '@/lib/server/retired-provider-fields';
+import { authorizeMediaModel } from '@/lib/server/model-config/media';
+import { modelAuthorizationResponse } from '@/lib/server/api-response';
 import { NextRequest } from 'next/server';
-import { transcribeAudio } from '@/lib/audio/asr-providers';
+import { ASRInputLimitError, transcribeAudio } from '@/lib/audio/asr-providers';
+import { resolveMediaSlot, type MediaConnection } from '@/lib/server/model-config/media';
+import { requestWorkspaceId } from '@/lib/server/model-config/runtime';
 import {
-  isServerConfiguredProvider,
-  isServerProviderDisabled,
-  resolveASRApiKey,
-  resolveASRBaseUrl,
-  resolveASRModel,
-  resolveServerASRProviderId,
-} from '@/lib/server/provider-config';
+  savedMediaConnection,
+  savedProviderRef,
+  savedProviderResponse,
+} from '@/lib/server/model-config/saved-provider';
 import type { ASRProviderId } from '@/lib/audio/types';
 import { createLogger } from '@/lib/logger';
 import { apiError, apiSuccess } from '@/lib/server/api-response';
-import { validateUrlForSSRF } from '@/lib/server/ssrf-guard';
+import { findUnsafeNetworkTargetError } from '@/lib/server/ssrf-guard';
 const log = createLogger('Transcription');
-
-export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
   let resolvedProviderId: string | undefined;
   let resolvedModelId: string | undefined;
   try {
     const formData = await req.formData();
+    const retired = retiredProviderFieldsResponse(formData, [
+      'providerId',
+      'modelId',
+      'apiKey',
+      'baseUrl',
+    ]);
+    if (retired) return retired;
     const audioFile = formData.get('audio') as File;
-    const providerId = formData.get('providerId') as ASRProviderId | null;
-    // Trim the client model id and normalize empty → undefined, matching the
-    // image/video generation routes (a pinned server model must never be
-    // shadowed by a whitespace-padded client id).
-    const modelId = (formData.get('modelId') as string | null)?.trim() || undefined;
     const language = formData.get('language') as string | null;
-    const apiKey = formData.get('apiKey') as string | null;
-    const baseUrl = formData.get('baseUrl') as string | null;
 
     if (!audioFile) {
       return apiError('MISSING_REQUIRED_FIELD', 400, 'Audio file is required');
     }
 
-    // Prefer an enabled operator-configured backend when the client omitted its
-    // selection. Never guess a vendor: fail loudly when no backend is enabled.
-    const effectiveProviderId =
-      providerId || (resolveServerASRProviderId() as ASRProviderId | undefined);
-    if (!effectiveProviderId) {
-      return apiError('MISSING_PROVIDER', 400, 'No enabled ASR provider is configured');
+    // Transcription uses the configured ASR slot.
+    // A settings test names a saved provider instead (`previewProvider`, with
+    // an optional `previewModel`): the server's configuration of it.
+    let connection: MediaConnection;
+    try {
+      const preview = savedProviderRef(
+        formData.get('previewProvider') ?? undefined,
+        formData.get('previewModel') ?? undefined,
+      );
+      connection = preview
+        ? await savedMediaConnection(req, 'asr', preview)
+        : await resolveMediaSlot('asr', {
+            workspaceId: await requestWorkspaceId(req),
+          });
+    } catch (error) {
+      const refused = savedProviderResponse(error, 'Speech recognition');
+      if (refused) return refused;
+      throw error;
     }
-    resolvedProviderId = effectiveProviderId;
-    resolvedModelId = modelId;
-
-    // Enforce server precedence: a force-disabled provider is off for everyone,
-    // regardless of any client key/selection — mirror the TTS contract (#665).
-    if (isServerProviderDisabled('asr', effectiveProviderId)) {
-      return apiError('PROVIDER_DISABLED', 403, 'This ASR provider is disabled by the server');
-    }
-
-    // Managed providers are admin-owned: ignore any client-sent key/baseUrl.
-    const managed = isServerConfiguredProvider('asr', effectiveProviderId);
-    const clientBaseUrl = managed ? undefined : baseUrl || undefined;
-    if (clientBaseUrl && process.env.NODE_ENV === 'production') {
-      const ssrfError = await validateUrlForSSRF(clientBaseUrl);
-      if (ssrfError) {
-        return apiError('INVALID_URL', 403, ssrfError);
-      }
-    }
+    resolvedProviderId = connection.providerId;
 
     const config = {
-      providerId: effectiveProviderId,
-      // A managed provider may pin its model list server-side
-      // (ASR_<PREFIX>_MODELS): an allowlisted client choice wins, otherwise the
-      // first pinned entry is the managed default; unmanaged providers use the
-      // client model directly.
-      modelId: resolveASRModel(effectiveProviderId, modelId),
+      providerId: connection.providerId as ASRProviderId,
+      modelId: connection.modelId,
       language: language || 'auto',
-      apiKey: resolveASRApiKey(effectiveProviderId, managed ? undefined : apiKey || undefined),
-      baseUrl: resolveASRBaseUrl(effectiveProviderId, clientBaseUrl),
+      apiKey: connection.apiKey ?? '',
+      baseUrl: connection.baseUrl,
+      // A user-supplied endpoint is judged under the strict public policy,
+      // even when the operator enabled local networks for their own backend.
+      publicOnly: connection.userEndpoint,
+      // A server-configured provider's endpoint may be on a local network.
+      managed: connection.managed,
     };
     // Reflect the resolved (possibly server-pinned) model in failure logs.
+    authorizeMediaModel(connection, 'asr', config.modelId);
     resolvedModelId = config.modelId;
 
     // Transcribe using the provider system
@@ -80,10 +77,20 @@ export async function POST(req: NextRequest) {
 
     return apiSuccess({ text: result.text });
   } catch (error) {
+    const authorization = modelAuthorizationResponse(error);
+    if (authorization) return authorization;
     log.error(
       `Transcription failed [provider=${resolvedProviderId ?? 'unknown'}, model=${resolvedModelId ?? 'default'}]:`,
       error,
     );
+    // Over the provider's size/duration limit: tell the user what to change.
+    if (error instanceof ASRInputLimitError) {
+      return apiError('ASR_INPUT_TOO_LARGE', 413, error.message);
+    }
+    const blocked = findUnsafeNetworkTargetError(error);
+    if (blocked) {
+      return apiError('INVALID_URL', 403, blocked.message);
+    }
     return apiError(
       'TRANSCRIPTION_FAILED',
       500,

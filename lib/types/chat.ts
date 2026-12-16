@@ -1,3 +1,4 @@
+import type { InteractiveStateEvidence } from '@/lib/interactive/chat-observation';
 /**
  * Shared Type Definitions for Multi-Agent Orchestration
  *
@@ -7,7 +8,6 @@
 
 import type { UIMessage } from 'ai';
 import type { CleanupSource } from '@/lib/playback/auto-resume';
-import type { ThinkingConfig } from './provider';
 
 // Session Types
 export type SessionType = 'qa' | 'discussion' | 'lecture';
@@ -22,7 +22,13 @@ export type SessionStatus =
 /**
  * Metadata attached to chat messages
  */
-export interface ChatMessageMetadata {
+/** Actual server transcription calls used to compose a learner message. */
+export interface ChatInputAttribution {
+  inputSource?: 'speech';
+  transcriptionCallIds?: readonly string[];
+}
+
+export interface ChatMessageMetadata extends ChatInputAttribution {
   senderName?: string;
   senderAvatar?: string;
   originalRole?: 'teacher' | 'agent' | 'user';
@@ -294,7 +300,6 @@ import type { SceneOutline } from '@/lib/types/generation';
 import type { AgentTurnSummary, WhiteboardActionRecord } from '@/lib/orchestration/types';
 import type { DirectorCompactionTrace } from '@/lib/chat/pi/director-compaction';
 import type { DirectorToolTraceEntry } from '@/lib/chat/pi/types';
-import type { BaiduSubSources, WebSearchProviderId } from '@/lib/web-search/types';
 
 /**
  * Accumulated director state passed between per-agent requests.
@@ -312,6 +317,25 @@ export interface SlideElementReference {
   sceneId: string;
   elementId: string;
 }
+
+/** Browser-selected identity for one source-authored Interactive DOM component. */
+export interface InteractiveComponentReference {
+  kind: 'interactive_component';
+  sceneId: string;
+  selector: string;
+}
+
+/** Identity only; content is resolved from this request's Stage snapshot. */
+export interface WhiteboardElementReference {
+  kind: 'whiteboard_element';
+  whiteboardId: string;
+  elementId: string;
+}
+
+export type ElementReference =
+  | SlideElementReference
+  | InteractiveComponentReference
+  | WhiteboardElementReference;
 
 /**
  * Request body for the stateless chat API
@@ -351,8 +375,10 @@ export interface StatelessChatRequest {
       }>;
     };
   };
-  /** Optional Pi-only, identity-only reference to one slide element. */
-  elementReference?: SlideElementReference;
+  /** Optional Pi-only, identity-only reference to one classroom component. */
+  elementReference?: ElementReference;
+  /** Request-scoped browser evidence, never a tool permission or static definition. */
+  interactiveState?: InteractiveStateEvidence;
   /** Agent configuration */
   config: {
     agentIds: string[];
@@ -376,10 +402,6 @@ export interface StatelessChatRequest {
       isGenerated?: boolean;
       boundStageId?: string;
     }>;
-    /** Pi PoC: max child agent turns in one server-side loop. */
-    piMaxAgentTurns?: number;
-    /** Pi PoC: max emitted actions per child agent turn. */
-    piMaxActionsPerAgent?: number;
     /** Pi PoC: opt in to whiteboard tools; defaults off to keep the first A/B pass comparable. */
     piEnableWhiteboardTools?: boolean;
   };
@@ -392,29 +414,6 @@ export interface StatelessChatRequest {
     nickname?: string;
     bio?: string;
   };
-  /** OpenAI-compatible API credentials */
-  apiKey: string;
-  baseUrl?: string;
-  model?: string;
-  providerType?: string;
-  /**
-   * Opt-in: enable provider-side thinking for this request. Default is
-   * `{ enabled: false }` (low-latency chat). Eval harness sets this to
-   * `{ enabled: true }` when `EVAL_ENABLE_THINKING=1`.
-   */
-  thinking?: ThinkingConfig;
-  /** UI-selected per-model thinking config. Takes precedence over `thinking`. */
-  thinkingConfig?: ThinkingConfig;
-  /** Toolbar-selected Web Search provider. Resolved server-side independently from the LLM. */
-  webSearchProviderId?: WebSearchProviderId;
-  /** Selected provider credential only; server-managed credentials remain authoritative. */
-  webSearchApiKey?: string;
-  /** Selected provider base URL only; validated server-side and ignored for managed providers. */
-  webSearchBaseUrl?: string;
-  /** Selected Claude Web Search model only. */
-  webSearchModelId?: string;
-  /** Selected Baidu Web Search sub-sources only. */
-  baiduSubSources?: BaiduSubSources;
 }
 
 /**
@@ -470,13 +469,15 @@ export type StatelessEvent =
           }
         | { kind: 'projection'; stageId: string; lastSeq: number };
     }
-  | { type: 'cue_user'; data: { fromAgentId?: string; prompt?: string } }
+  | { type: 'cue_user'; data: { fromAgentId?: string; prompt?: string; options?: string[] } }
   | {
       type: 'done';
       data: {
         totalActions: number;
         totalAgents: number;
         agentHadContent?: boolean;
+        /** A teacher or assistant call this request failed or produced nothing visible. */
+        teachingAgentFailedOrEmpty?: boolean;
         cueUserReceived?: boolean;
         sessionClosed?: boolean;
         endReason?: string;
@@ -485,4 +486,12 @@ export type StatelessEvent =
         directorState?: DirectorState;
       };
     }
-  | { type: 'error'; data: { message: string } };
+  | {
+      type: 'error';
+      data: {
+        message: string;
+        errorCode?: 'PROVIDER_ACTION_REQUIRED';
+        reason?: string;
+        messageKey?: string;
+      };
+    };
